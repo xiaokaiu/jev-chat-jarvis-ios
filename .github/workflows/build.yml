@@ -1,0 +1,80 @@
+name: Build JevJarvis (iOS)
+
+# 在 macOS Runner 上编译 iOS 工程：无签名自检 + 产出未签名 App/IPA。
+# 说明：iOS 编译只能在 macOS + Xcode 上完成，Windows/Linux 无法运行 xcodebuild。
+# 未签名产物无法直接安装到未越狱的 iPhone；真机安装需在本机 Xcode 用你的 Apple ID 重新签名。
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: 无签名编译自检 + 产物
+    runs-on: macos-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain versions
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Regenerate Xcode project from project.yml
+        run: xcodegen generate
+
+      # 核心口径层回归；失败不阻断整条编译流水线
+      - name: Shared logic regression (PromptCheck)
+        continue-on-error: true
+        run: |
+          mkdir -p build
+          swiftc -o build/jevcheck tools/PromptCheck/main.swift Shared/*.swift
+          build/jevcheck
+
+      - name: Archive (unsigned, device SDK)
+        run: |
+          xcodebuild \
+            -project JevJarvis.xcodeproj \
+            -scheme JevJarvis \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/JevJarvis.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            DEVELOPMENT_TEAM="" \
+            archive
+
+      - name: Verify embedded extensions
+        run: |
+          APP="$PWD/build/JevJarvis.xcarchive/Products/Applications/JevJarvis.app"
+          test -d "$APP" || { echo "::error::missing app bundle"; exit 1; }
+          echo "--- PlugIns ---"
+          ls -la "$APP/PlugIns" || true
+          test -d "$APP/PlugIns/JevKeyboard.appex" || { echo "::error::missing JevKeyboard.appex"; exit 1; }
+          test -d "$APP/PlugIns/JevLive.appex" || { echo "::error::missing JevLive.appex"; exit 1; }
+
+      - name: Pack unsigned IPA
+        run: |
+          mkdir -p build/ipa/Payload
+          cp -R "$PWD/build/JevJarvis.xcarchive/Products/Applications/JevJarvis.app" build/ipa/Payload/
+          cd build/ipa
+          zip -qry "../JevJarvis-unsigned.ipa" Payload
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: JevJarvis-unsigned-${{ github.sha }}
+          path: |
+            build/JevJarvis-unsigned.ipa
+            build/JevJarvis.xcarchive/Products/Applications/JevJarvis.app
+          if-no-files-found: error
